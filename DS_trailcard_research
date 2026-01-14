@@ -1,0 +1,603 @@
+!pip -q install beautifulsoup4 pillow pandas numpy matplotlib scikit-learn tqdm wordcloud
+
+import os, re, time, random
+from pathlib import Path
+import requests
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from bs4 import BeautifulSoup
+from PIL import Image
+from tqdm.auto import tqdm
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import confusion_matrix, classification_report
+import tensorflow as tf
+from tensorflow.keras import layers, models
+from IPython.display import display
+
+from google.colab import drive
+drive.mount("/content/drive")
+
+# basic reproducibility
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+
+# nicer dataframe + figure defaults
+pd.set_option("display.max_colwidth", 120)
+plt.rcParams["figure.dpi"] = 140
+
+# collection gallery pages
+URL_AEC = "https://digital.library.unt.edu/explore/collections/TRAMC/browse/?fq=str_title_serial%3AAtomic+Energy+Commission+Reports&display=grid"
+URL_HANFORD = "https://digital.library.unt.edu/explore/collections/TRAMC/browse/?fq=str_title_serial%3AHanford+Works+Reports&display=grid"
+URL_ORNL = "https://digital.library.unt.edu/explore/collections/TRAMC/browse/?fq=str_title_serial%3AOak+Ridge+National+Laboratory+Reports&display=grid"
+UNT_BASE = "https://digital.library.unt.edu"
+
+# project folders for saved outputs
+ROOT = Path("trail_project")
+IMG_DIR = ROOT / "images"
+FIG_DIR = ROOT / "figures"
+TAB_DIR = ROOT / "tables"
+ROOT.mkdir(exist_ok=True)
+IMG_DIR.mkdir(parents=True, exist_ok=True)
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+TAB_DIR.mkdir(parents=True, exist_ok=True)
+
+print("Created:", ROOT)
+
+# one session for faster requests
+SESSION = requests.Session()
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+# fetch html with simple retries
+def get_html(url, sleep=0.5, retries=3):
+    for attempt in range(retries):
+        try:
+            r = SESSION.get(url, headers=HEADERS, timeout=30)
+            r.raise_for_status()
+            time.sleep(sleep)
+            return r.text
+        except Exception:
+            if attempt == retries - 1:
+                raise
+            time.sleep(1.0 + attempt)
+
+# try higher quality image urls when possible
+def to_med_res(src):
+    return src.replace("/thumbnail/", "/m1/1/med_res/")
+
+# pull image srcs from a gallery page
+def extract_image_srcs_from_gallery(html_text):
+    soup = BeautifulSoup(html_text, "html.parser")
+    imgs = soup.find_all("img")
+    srcs = []
+    for img in imgs:
+        if not img.has_attr("src"):
+            continue
+        src = img["src"]
+        if "metadc" in src:
+            srcs.append(src)
+    return list(dict.fromkeys(srcs))
+
+# download one image and save it to disk
+def download_image(src, out_path):
+    candidates = [to_med_res(src), src]
+    last_err = None
+
+    for cand in candidates:
+        try:
+            url = cand if cand.startswith("http") else (UNT_BASE + cand)
+            r = SESSION.get(url, headers=HEADERS, stream=True, timeout=60)
+            r.raise_for_status()
+            im = Image.open(r.raw).convert("RGB")
+            im.save(out_path)
+            im.close()
+            return str(url)
+        except Exception as e:
+            last_err = e
+
+    raise last_err
+
+# scrape a collection by paging through the gallery
+def scrape_collection(base_url, label, max_pages=5):
+    records = []
+    offsets = [i * 24 for i in range(max_pages)]
+
+    out_dir = IMG_DIR / label
+    out_dir.mkdir(exist_ok=True)
+
+    failed_count = 0
+
+    for page_idx, offset in enumerate(tqdm(offsets, desc=f"Scraping {label}")):
+        url = base_url + f"&start={offset}"
+        html = get_html(url)
+
+        srcs = extract_image_srcs_from_gallery(html)
+
+        for img_idx, src in enumerate(srcs):
+            fname = f"{label}_{page_idx}_{img_idx}.png"
+            out_path = out_dir / fname
+
+            if out_path.exists():
+                records.append({
+                    "filepath": str(out_path),
+                    "label": label,
+                    "source_url": None
+                })
+                continue
+
+            try:
+                final_url = download_image(src, out_path)
+                records.append({
+                    "filepath": str(out_path),
+                    "label": label,
+                    "source_url": final_url
+                })
+            except Exception as e:
+                failed_count += 1
+                continue
+
+    print(f"{label}: Successfully downloaded {len(records)} images, {failed_count} failed")
+    return pd.DataFrame(records, columns=["filepath", "label", "source_url"])
+
+# download images from all three collections
+df_aec = scrape_collection(URL_AEC, "AEC", max_pages=10)
+df_hanford = scrape_collection(URL_HANFORD, "HANFORD", max_pages=10)
+df_ornl = scrape_collection(URL_ORNL, "ORNL", max_pages=10)
+
+df_images = pd.concat([df_aec, df_hanford, df_ornl], ignore_index=True)
+
+# validate that images actually exist and are valid
+print(f"Total images before validation: {len(df_images)}")
+df_images = df_images[df_images['filepath'].apply(os.path.exists)].reset_index(drop=True)
+print(f"Total images after validation: {len(df_images)}")
+
+df_images.head()
+
+print(df_images["label"].value_counts())
+
+# save the image list for the report
+meta_path = TAB_DIR / "image_metadata.csv"
+df_images.to_csv(meta_path, index=False)
+meta_path
+
+# make a table of images per label
+count_table = df_images["label"].value_counts().reset_index()
+count_table.columns = ["label", "count"]
+count_table
+
+# bar chart of class counts
+plt.figure()
+plt.bar(count_table["label"], count_table["count"])
+plt.title("Number of Images per Collection")
+plt.ylabel("Count")
+plt.savefig(FIG_DIR / "class_counts.png")
+plt.show()
+
+# show a few example scans per class
+def show_samples(df, label, n=6):
+    subset = df[df["label"] == label].sample(n=min(n, len(df)), random_state=SEED)
+    plt.figure(figsize=(10, 4))
+    for i, (_, row) in enumerate(subset.iterrows()):
+        plt.subplot(1, n, i + 1)
+        img = Image.open(row["filepath"])
+        plt.imshow(img)
+        plt.axis("off")
+    plt.suptitle(f"Sample images: {label}")
+    plt.show()
+
+for lbl in ["AEC", "HANFORD", "ORNL"]:
+    show_samples(df_images, lbl)
+
+# train/val/test split with balanced labels
+train_df, temp_df = train_test_split(
+    df_images,
+    test_size=0.3,
+    stratify=df_images["label"],
+    random_state=SEED
+)
+
+val_df, test_df = train_test_split(
+    temp_df,
+    test_size=0.5,
+    stratify=temp_df["label"],
+    random_state=SEED
+)
+
+print(len(train_df), len(val_df), len(test_df))
+
+# logistic regression
+
+
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+
+# images into vectors
+def load_flat(path):
+    img = Image.open(path).convert("L").resize((64, 64))
+    arr = np.array(img, dtype=np.float32) / 255.0
+    return arr.flatten()
+
+X_lr = np.stack([load_flat(p) for p in df_images["filepath"]])
+y_lr = df_images["label"].map({"AEC": 0, "HANFORD": 1, "ORNL": 2}).values
+
+X_lr_train, X_lr_test, y_lr_train, y_lr_test = train_test_split(
+    X_lr, y_lr, test_size=0.3, stratify=y_lr, random_state=SEED
+)
+
+scaler = StandardScaler()
+X_lr_train = scaler.fit_transform(X_lr_train)
+X_lr_test = scaler.transform(X_lr_test)
+
+lr_clf = LogisticRegression(
+    max_iter=2000,
+    multi_class="multinomial",
+    solver="lbfgs",
+    n_jobs=-1
+)
+
+lr_clf.fit(X_lr_train, y_lr_train)
+lr_preds = lr_clf.predict(X_lr_test)
+
+print("\nLogistic Regression Baseline Results:")
+print(classification_report(y_lr_test, lr_preds, target_names=["AEC", "HANFORD", "ORNL"]))
+
+chosen_lr = 1e-3
+chosen_epochs = 6
+chosen_batch_size = 32
+
+model = models.Sequential([
+    layers.Input(shape=(128, 128, 3)),
+    layers.Conv2D(16, 3, activation="relu"),
+    layers.MaxPooling2D(),
+    layers.Conv2D(32, 3, activation="relu"),
+    layers.MaxPooling2D(),
+    layers.Flatten(),
+    layers.Dense(64, activation="relu"),
+    layers.Dense(3, activation="softmax")
+])
+
+model.compile(
+    optimizer=tf.keras.optimizers.Adam(learning_rate=chosen_lr),
+    loss="sparse_categorical_crossentropy",
+    metrics=["accuracy"]
+)
+
+IMG_SIZE = (128, 128)
+BATCH = chosen_batch_size
+AUTOTUNE = tf.data.AUTOTUNE
+
+label_lookup = tf.lookup.StaticHashTable(
+    tf.lookup.KeyValueTensorInitializer(
+        keys=tf.constant(["AEC", "HANFORD", "ORNL"]),
+        values=tf.constant([0, 1, 2], dtype=tf.int32),
+    ),
+    default_value=-1
+)
+
+def preprocess(path, label_str):
+    img = tf.io.read_file(path)
+    img = tf.image.decode_image(img, channels=3, expand_animations=False)
+    img.set_shape([None, None, 3])
+    img = tf.image.resize(img, IMG_SIZE)
+    img = tf.cast(img, tf.float32) / 255.0
+    y = label_lookup.lookup(label_str)
+    return img, y
+
+def make_ds(df, shuffle=False):
+    ds = tf.data.Dataset.from_tensor_slices((df["filepath"].values, df["label"].values))
+    if shuffle:
+        ds = ds.shuffle(min(len(df), 1000), seed=SEED, reshuffle_each_iteration=True)
+    ds = ds.map(preprocess, num_parallel_calls=AUTOTUNE)
+    ds = ds.batch(BATCH)
+    ds = ds.prefetch(AUTOTUNE)
+    return ds
+
+train_ds = make_ds(train_df, shuffle=True)
+val_ds = make_ds(val_df, shuffle=False)
+test_ds = make_ds(test_df, shuffle=False)
+
+history = model.fit(train_ds, validation_data=val_ds, epochs=chosen_epochs)
+
+test_probs = model.predict(test_ds)
+test_preds = test_probs.argmax(axis=1)
+y_test = np.concatenate([y.numpy() for _, y in test_ds], axis=0)
+
+target_names = ["AEC", "HANFORD", "ORNL"]
+print(classification_report(y_test, test_preds, target_names=target_names))
+
+test_probs = model.predict(test_ds)
+test_preds = test_probs.argmax(axis=1)
+y_test = np.concatenate([y.numpy() for _, y in test_ds], axis=0)
+
+target_names = ["AEC", "HANFORD", "ORNL"]
+print(classification_report(y_test, test_preds, target_names=target_names))
+
+cm = confusion_matrix(y_test, test_preds)
+
+plt.figure()
+plt.imshow(cm, cmap="Blues")
+plt.colorbar()
+plt.xticks(range(3), target_names)
+plt.yticks(range(3), target_names)
+plt.xlabel("Predicted")
+plt.ylabel("True")
+plt.title("Confusion Matrix")
+plt.savefig(FIG_DIR / "confusion_matrix.png")
+plt.show()
+
+# error analysis + misclassified examples
+
+mis_idx = np.where(test_preds != y_test)[0]
+print("Total misclassified:", len(mis_idx))
+
+n_show = min(12, len(mis_idx))
+plt.figure(figsize=(12, 6))
+
+for i, idx in enumerate(mis_idx[:n_show]):
+    img_path = test_df.iloc[idx]["filepath"]
+    true_lbl = target_names[y_test[idx]]
+    pred_lbl = target_names[test_preds[idx]]
+
+    plt.subplot(3, 4, i + 1)
+    img = Image.open(img_path)
+    plt.imshow(img)
+    plt.title(f"T:{true_lbl} / P:{pred_lbl}", fontsize=9)
+    plt.axis("off")
+
+plt.suptitle("CNN Misclassified Examples")
+plt.tight_layout()
+plt.savefig(FIG_DIR / "cnn_misclassified_examples.png")
+plt.show()
+
+model.save(ROOT / "cnn_classifier.keras")
+print(f"Model saved to {ROOT / 'cnn_classifier.keras'}")
+
+plt.figure()
+plt.plot(history.history["accuracy"], label="train")
+plt.plot(history.history["val_accuracy"], label="val")
+plt.xlabel("Epoch")
+plt.ylabel("Accuracy")
+plt.legend()
+plt.title("CNN Training Accuracy")
+plt.savefig(FIG_DIR / "cnn_accuracy.png")
+plt.show()
+
+# save OCR subset for the CPU phase
+ocr_subset = (
+    df_images.groupby("label", group_keys=False)
+    .apply(lambda x: x.sample(n=5, random_state=SEED))[["label", "filepath"]]
+    .reset_index(drop=True)
+)
+ocr_subset.to_csv(TAB_DIR / "ocr_subset.csv", index=False)
+print("Saved:", TAB_DIR / "ocr_subset.csv")
+
+import shutil, os
+from pathlib import Path
+
+SRC = Path("trail_project")
+DST = Path("/content/drive/MyDrive/trail_project")
+
+if DST.exists():
+    shutil.rmtree(DST)
+
+print("AEC pngs:", len(list((IMG_DIR/"AEC").glob("*.png"))))
+print("HANFORD pngs:", len(list((IMG_DIR/"HANFORD").glob("*.png"))))
+print("ORNL pngs:", len(list((IMG_DIR/"ORNL").glob("*.png"))))
+assert len(list((IMG_DIR/"HANFORD").glob("*.png"))) > 0, "HANFORD folder is empty BEFORE copying to Drive"
+
+shutil.copytree(SRC, DST)
+print("Saved to Drive:", DST)
+
+#CPU
+
+!pip -q install easyocr wordcloud
+
+import os, random, re, shutil
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from PIL import Image
+from sklearn.model_selection import train_test_split
+
+import easyocr
+from tensorflow.keras import layers, models
+from wordcloud import WordCloud
+
+from google.colab import drive
+drive.mount("/content/drive")
+
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+
+ROOT = Path("trail_project")
+IMG_DIR = ROOT / "images"
+FIG_DIR = ROOT / "figures"
+TAB_DIR = ROOT / "tables"
+
+SRC = Path("/content/drive/MyDrive/trail_project")
+DST = ROOT
+
+if DST.exists():
+    shutil.rmtree(DST)
+
+shutil.copytree(SRC, DST)
+print("Restored from Drive:", DST)
+
+assert (TAB_DIR / "ocr_subset.csv").exists(), "Missing tables/ocr_subset.csv in restored project"
+print("Looks good: ocr_subset.csv found")
+
+ocr_subset = pd.read_csv(TAB_DIR / "ocr_subset.csv")
+
+print("IMG_DIR exists:", IMG_DIR.exists())
+print("Total PNGs:", len(list(IMG_DIR.rglob("*.png"))))
+
+missing = []
+for p in ocr_subset["filepath"]:
+    p = Path(str(p))
+    candidates = [p, ROOT / p, IMG_DIR / p]
+    if not any(c.exists() for c in candidates):
+        missing.append(str(p))
+
+print("Missing subset files:", len(missing))
+for m in missing:
+    print(" -", m)
+
+han_dir = IMG_DIR / "HANFORD"
+print("\nHANFORD dir exists:", han_dir.exists())
+if han_dir.exists():
+    han_pngs = sorted(han_dir.glob("*.png"))
+    print("HANFORD PNG count:", len(han_pngs))
+    print("First 5:", [x.name for x in han_pngs[:5]])
+
+def resolve_existing_image_path(p):
+    p = Path(str(p))
+
+    if p.exists():
+        return str(p)
+
+    p2 = ROOT / p
+    if p2.exists():
+        return str(p2)
+
+    p3 = IMG_DIR / p
+    if p3.exists():
+        return str(p3)
+
+    matches = sorted(IMG_DIR.rglob(p.name))
+    if len(matches) >= 1:
+        return str(matches[0])
+
+    raise FileNotFoundError(f"Could not resolve image path: {p}")
+
+ocr_subset["filepath"] = ocr_subset["filepath"].apply(resolve_existing_image_path)
+
+reader = easyocr.Reader(["en"], gpu=False)
+
+def run_easyocr(image_path):
+    try:
+        lines = reader.readtext(str(image_path), detail=0, paragraph=True)
+        return re.sub(r"\s+", " ", " ".join(lines)).strip()
+    except Exception:
+        return ""
+
+ocr_results = ocr_subset.copy()
+ocr_results["text"] = ocr_results["filepath"].apply(run_easyocr)
+ocr_results["num_words"] = ocr_results["text"].fillna("").astype(str).str.split().str.len()
+
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+ocr_results.to_csv(TAB_DIR / "deepseek_ocr_results.csv", index=False)
+print("Saved OCR results:", TAB_DIR / "deepseek_ocr_results.csv")
+
+plt.figure()
+plt.hist(ocr_results["num_words"].values)
+plt.xlabel("Word count")
+plt.ylabel("Frequency")
+plt.title("OCR Word Count Distribution")
+plt.savefig(FIG_DIR / "ocr_word_counts.png")
+plt.show()
+
+ocr_summary = (
+    ocr_results
+    .groupby("label")["num_words"]
+    .agg(["mean", "median"])
+    .reset_index()
+)
+
+print("\nOCR word count summary by label:")
+display(ocr_summary)
+
+ocr_summary.to_csv(TAB_DIR / "ocr_wordcount_summary.csv", index=False)
+
+# top 10 words per label
+def top_words(text_series, k=10):
+    words = " ".join(text_series).lower().split()
+    return pd.Series(words).value_counts().head(k)
+
+for lbl in ocr_results["label"].unique():
+    top = top_words(ocr_results[ocr_results["label"] == lbl]["text"])
+    print(f"\nTop OCR words for {lbl}:")
+    print(top)
+
+df_meta = pd.read_csv(TAB_DIR / "image_metadata.csv")
+df_meta = df_meta[df_meta["filepath"].apply(os.path.exists)].reset_index(drop=True)
+
+IMG_SIZE = (128, 128)
+
+def load_x(path):
+    img = Image.open(path).convert("RGB").resize(IMG_SIZE)
+    return np.array(img, dtype=np.float32) / 255.0
+
+def ink_density(path, thresh=0.80):
+    # grayscale in [0,1]
+    img = Image.open(path).convert("L").resize(IMG_SIZE)
+    arr = np.array(img, dtype=np.float32) / 255.0
+    # "ink" = dark pixels
+    return float((arr < thresh).mean())
+
+# build X and y
+X_reg = np.stack([load_x(p) for p in df_meta["filepath"]])
+y_reg = np.array([ink_density(p) for p in df_meta["filepath"]], dtype=np.float32)
+
+print("\nInk density statistics:")
+print("min:", y_reg.min())
+print("max:", y_reg.max())
+print("mean:", y_reg.mean())
+print("std:", y_reg.std())
+
+plt.figure()
+plt.hist(y_reg, bins=30)
+plt.xlabel("Ink density")
+plt.ylabel("Frequency")
+plt.title("Ink Density Distribution")
+plt.savefig(FIG_DIR / "ink_density_hist.png")
+plt.show()
+
+Xr_train, Xr_test, yr_train, yr_test = train_test_split(
+    X_reg, y_reg, test_size=0.3, random_state=SEED
+)
+
+reg_model = models.Sequential([
+    layers.Input(shape=(128, 128, 3)),
+    layers.Conv2D(16, 3, activation="relu"),
+    layers.MaxPooling2D(),
+    layers.Conv2D(32, 3, activation="relu"),
+    layers.MaxPooling2D(),
+    layers.Flatten(),
+    layers.Dense(64, activation="relu"),
+    layers.Dense(1)
+])
+
+reg_model.compile(optimizer="adam", loss="mse", metrics=["mae"])
+reg_model.fit(Xr_train, yr_train, epochs=6, batch_size=32, validation_split=0.2, verbose=1)
+
+reg_model.save(ROOT / "ink_density_regression.keras")
+print("Saved regression model:", ROOT / "ink_density_regression.keras")
+
+reg_pred = reg_model.predict(Xr_test).ravel()
+
+mse = np.mean((reg_pred - yr_test) ** 2)
+mae = np.mean(np.abs(reg_pred - yr_test))
+print("Regression MSE:", mse)
+print("Regression MAE:", mae)
+
+baseline_pred = np.full_like(yr_test, yr_train.mean())
+baseline_mse = np.mean((baseline_pred - yr_test) ** 2)
+baseline_mae = np.mean(np.abs(baseline_pred - yr_test))
+
+print("\nBaseline (mean) regression:")
+print("Baseline MSE:", baseline_mse)
+print("Baseline MAE:", baseline_mae)
+
+plt.figure()
+plt.scatter(yr_test, reg_pred, s=10)
+plt.xlabel("True ink density")
+plt.ylabel("Predicted ink density")
+plt.title("Regression: Predicted vs True (Ink Density)")
+plt.savefig(FIG_DIR / "ink_density_pred_vs_true.png")
+plt.show()
